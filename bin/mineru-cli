@@ -1,0 +1,409 @@
+#!/bin/bash
+# MinerU CLI工具 - 完全独立封装版
+# 版本: v5.0
+# 更新日期: 2026-02-01
+
+set -e
+
+# 获取skill目录
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB_DIR="$SCRIPT_DIR/lib"
+ENV_DIR="$SCRIPT_DIR/env/mineru_venv"
+
+# 加载核心库
+source "$LIB_DIR/logger.sh"
+source "$LIB_DIR/validator.sh"
+source "$LIB_DIR/processor.sh"
+source "$LIB_DIR/cleanup.sh"
+
+# 默认配置
+GPU_ENABLED=false
+VRAM_SIZE=1024
+AUTO_CLEANUP=true
+MAX_RETRIES=3
+VERBOSE=false
+JOBS=1
+
+# 显示帮助信息
+show_help() {
+    cat << EOF
+MinerU PDF转换器 v5.0（完全独立封装版）
+
+用法: mineru-cli <command> [options]
+
+命令:
+  convert <file>       转换单个PDF文件为Markdown
+  batch <directory>    批量转换目录下所有PDF文件
+  clean                清理临时文件
+  status               查看处理状态
+  healthcheck          健康检查
+  help                 显示此帮助信息
+
+参数:
+  -o, --output <dir>     输出目录（默认: PDF文件所在目录）
+  --gpu                  启用GPU加速（默认: 关闭）
+  --vram <size>          GPU显存大小(MB)（默认: 1024）
+  --no-cleanup           禁用自动清理临时文件
+  --retry <num>          失败重试次数（默认: 3）
+  --verbose              详细日志输出
+  --jobs <num>           批量并发数（默认: 1）
+
+示例:
+  # 转换单个文件
+  mineru-cli convert file.pdf
+
+  # 启用GPU加速
+  mineru-cli convert file.pdf --gpu --vram 1024
+
+  # 批量处理目录
+  mineru-cli batch /path/to/pdfs/ --resume
+
+  # 清理临时文件
+  mineru-cli clean --all
+
+更多信息请查看: $SCRIPT_DIR/README.md
+EOF
+}
+
+# 检查虚拟环境
+check_venv() {
+    if [ ! -d "$ENV_DIR" ]; then
+        echo "错误: 虚拟环境不存在: $ENV_DIR"
+        echo "请运行安装脚本或检查skill目录结构"
+        exit 1
+    fi
+
+    if [ ! -f "$ENV_DIR/bin/activate" ]; then
+        echo "错误: 虚拟环境不完整，缺少activate脚本"
+        exit 1
+    fi
+}
+
+# 主转换函数
+cmd_convert() {
+    local pdf_file="$1"
+    shift
+
+    # 解析参数
+    local output_dir=""
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -o|--output)
+                output_dir="$2"
+                shift 2
+                ;;
+            --gpu)
+                GPU_ENABLED=true
+                shift
+                ;;
+            --vram)
+                VRAM_SIZE="$2"
+                shift 2
+                ;;
+            --no-cleanup)
+                AUTO_CLEANUP=false
+                shift
+                ;;
+            --retry)
+                MAX_RETRIES="$2"
+                shift 2
+                ;;
+            --verbose)
+                VERBOSE=true
+                shift
+                ;;
+            *)
+                echo "未知参数: $1"
+                show_help
+                exit 1
+                ;;
+        esac
+    done
+
+    # 验证输入文件
+    validate_pdf "$pdf_file" || exit 1
+
+    # 设置输出目录
+    if [ -z "$output_dir" ]; then
+        output_dir="$(dirname "$pdf_file")"
+    fi
+
+    # 激活虚拟环境
+    source "$ENV_DIR/bin/activate"
+
+    # 执行转换
+    log_info "开始处理: $pdf_file"
+    log_info "输出目录: $output_dir"
+    log_info "GPU加速: $GPU_ENABLED"
+    log_info "显存大小: ${VRAM_SIZE}MB"
+
+    process_single_pdf "$pdf_file" "$output_dir" "$GPU_ENABLED" "$VRAM_SIZE"
+
+    if [ $? -eq 0 ]; then
+        log_success "转换完成: ${output_dir}/$(basename "$pdf_file" .pdf).md"
+    else
+        log_error "转换失败"
+        exit 1
+    fi
+}
+
+# 批量处理函数
+cmd_batch() {
+    local target_dir="$1"
+    shift
+
+    local resume=false
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --resume)
+                resume=true
+                shift
+                ;;
+            --jobs)
+                JOBS="$2"
+                shift 2
+                ;;
+            -o|--output)
+                output_dir="$2"
+                shift 2
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+
+    if [ ! -d "$target_dir" ]; then
+        log_error "目录不存在: $target_dir"
+        exit 1
+    fi
+
+    cd "$target_dir"
+
+    # 收集待处理文件
+    PDF_FILES=()
+    for pdf in *.pdf; do
+        if [ -f "$pdf" ]; then
+            if [ "$resume" = true ]; then
+                output_md="${pdf%.pdf}.md"
+                if [ ! -f "$output_md" ]; then
+                    PDF_FILES+=("$pdf")
+                fi
+            else
+                PDF_FILES+=("$pdf")
+            fi
+        fi
+    done
+
+    if [ ${#PDF_FILES[@]} -eq 0 ]; then
+        log_info "没有待处理的PDF文件"
+        exit 0
+    fi
+
+    log_info "发现 ${#PDF_FILES[@]} 个PDF文件"
+    log_info "开始批量处理..."
+
+    # 激活虚拟环境
+    source "$ENV_DIR/bin/activate"
+
+    # 串行处理（推荐）
+    for pdf in "${PDF_FILES[@]}"; do
+        log_info "正在处理: $pdf (${#PDF_FILES[@]}个文件待处理)"
+
+        process_single_pdf "$pdf" "$(pwd)" "$GPU_ENABLED" "$VRAM_SIZE"
+
+        if [ $? -ne 0 ]; then
+            log_warning "处理失败: $pdf"
+        fi
+    done
+
+    log_success "批量处理完成"
+}
+
+# 清理函数
+cmd_clean() {
+    local clean_all=false
+    local clean_logs=false
+    local workspace_id=""
+
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --all)
+                clean_all=true
+                shift
+                ;;
+            --logs-only)
+                clean_logs=true
+                shift
+                ;;
+            --workspace)
+                workspace_id="$2"
+                shift 2
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+
+    if [ "$clean_all" = true ]; then
+        cleanup_all_temp
+    elif [ -n "$workspace_id" ]; then
+        cleanup_workspace ".mineru_temp/workspace_${workspace_id}"
+    elif [ "$clean_logs" = true ]; then
+        cleanup_logs
+    else
+        log_info "使用 --all 清理所有临时文件"
+        log_info "使用 --workspace <id> 清理指定工作空间"
+    fi
+}
+
+# 状态查看函数
+cmd_status() {
+    local show_resources=false
+
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --resources)
+                show_resources=true
+                shift
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+
+    echo "=== MinerU处理状态 ==="
+
+    # 检查临时目录
+    if [ -d ".mineru_temp" ]; then
+        workspace_count=$(ls -1 .mineru_temp/ 2>/dev/null | wc -l)
+        temp_size=$(du -sh .mineru_temp 2>/dev/null | cut -f1)
+        echo "临时工作空间: ${workspace_count}个 (${temp_size})"
+    else
+        echo "临时工作空间: 无"
+    fi
+
+    # 检查运行中的进程
+    mineru_procs=$(ps aux | grep -i mineru | grep -v grep | wc -l)
+    echo "运行中的进程: ${mineru_procs}个"
+
+    if [ "$show_resources" = true ]; then
+        echo ""
+        echo "=== 系统资源 ==="
+
+        # CPU使用率
+        cpu_usage=$(top -l 1 | grep "CPU usage" | awk '{print $3}' | sed 's/%//')
+        echo "CPU使用率: ${cpu_usage}%"
+
+        # 内存使用
+        mem_free=$(vm_stat | grep "Pages free" | awk '{print $3}' | sed 's/\.//')
+        mem_free_mb=$((mem_free * 4096 / 1024 / 1024))
+        echo "可用内存: ${mem_free_mb}MB"
+    fi
+}
+
+# 健康检查函数
+cmd_healthcheck() {
+    echo "=== MinerU工具健康检查 ==="
+
+    # 1. 检查虚拟环境
+    echo "1️⃣ 虚拟环境:"
+    if [ -d "$ENV_DIR" ]; then
+        echo "   ✅ 虚拟环境存在: $ENV_DIR"
+
+        source "$ENV_DIR/bin/activate"
+        mineru_version=$(mineru --version 2>/dev/null || echo "未安装")
+        echo "   版本: $mineru_version"
+    else
+        echo "   ❌ 虚拟环境不存在: $ENV_DIR"
+    fi
+
+    # 2. 检查核心库
+    echo "2️⃣ 核心库:"
+    for lib in logger.sh validator.sh processor.sh cleanup.sh; do
+        if [ -f "$LIB_DIR/$lib" ]; then
+            echo "   ✅ $lib"
+        else
+            echo "   ❌ $lib 缺失"
+        fi
+    done
+
+    # 3. 检查临时目录
+    echo "3️⃣ 临时目录:"
+    if [ -d ".mineru_temp" ]; then
+        temp_size=$(du -sh .mineru_temp 2>/dev/null | cut -f1)
+        workspace_count=$(ls -1 .mineru_temp/ 2>/dev/null | wc -l)
+        echo "   ⚠️ 临时目录存在 (${temp_size}, ${workspace_count}个工作空间)"
+        echo "   💡 建议清理: mineru-cli clean --all"
+    else
+        echo "   ✅ 临时目录干净"
+    fi
+
+    # 4. 检查系统资源
+    echo "4️⃣ 系统资源:"
+    mem_free=$(vm_stat | grep "Pages free" | awk '{print $3}' | sed 's/\.//')
+    mem_free_mb=$((mem_free * 4096 / 1024 / 1024))
+    echo "   可用内存: ${mem_free_mb}MB"
+
+    cpu_usage=$(top -l 1 | grep "CPU usage" | awk '{print $3}' | sed 's/%//')
+    echo "   CPU使用率: ${cpu_usage}%"
+
+    # 5. 检查进程
+    echo "5️⃣ MinerU进程:"
+    mineru_procs=$(ps aux | grep -i mineru | grep -v grep | wc -l)
+    if [ $mineru_procs -eq 0 ]; then
+        echo "   ✅ 无运行中的进程"
+    else
+        echo "   ⚠️ 发现 ${mineru_procs} 个mineru进程"
+        ps aux | grep -i mineru | grep -v grep
+    fi
+
+    echo "=== 检查完成 ==="
+}
+
+# 主函数
+main() {
+    # 检查虚拟环境
+    check_venv
+
+    # 解析命令
+    if [ $# -eq 0 ]; then
+        show_help
+        exit 0
+    fi
+
+    local command="$1"
+    shift
+
+    case $command in
+        convert)
+            cmd_convert "$@"
+            ;;
+        batch)
+            cmd_batch "$@"
+            ;;
+        clean)
+            cmd_clean "$@"
+            ;;
+        status)
+            cmd_status "$@"
+            ;;
+        healthcheck)
+            cmd_healthcheck
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            echo "未知命令: $command"
+            echo ""
+            show_help
+            exit 1
+            ;;
+    esac
+}
+
+# 执行主函数
+main "$@"
